@@ -1,0 +1,45 @@
+name: Health-Monitor testen
+
+on:
+  pull_request:
+    paths:
+      - 'services/HealthMonitor.php'
+      - 'scripts/check-health-monitor.php'
+      - 'migrations/**'
+      - '.github/workflows/health-monitor-tests.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  health-monitor:
+    runs-on: ubuntu-latest
+    services:
+      db:
+        image: mariadb:11.4
+        env:
+          MARIADB_RANDOM_ROOT_PASSWORD: '1'
+          MARIADB_DATABASE: digiwtal_health_test
+          MARIADB_USER: healthtest
+          MARIADB_PASSWORD: healthtest
+        ports:
+          - 3306/tcp
+        options: --health-cmd="healthcheck.sh --connect --innodb_initialized" --health-interval=5s --health-timeout=5s --health-retries=15
+    steps:
+      - uses: actions/checkout@v4
+      - name: PHP-Treiber sicherstellen
+        run: |
+          if ! php -r 'exit(extension_loaded("pdo_mysql") ? 0 : 1);'; then
+            sudo apt-get update
+            sudo apt-get install -y php-cli php-mysql
+          fi
+      - name: Syntax prüfen
+        run: |
+          php -l services/HealthMonitor.php
+          php -l scripts/check-health-monitor.php
+      - name: Alarmzustände und Speicherung prüfen
+        env:
+          HEALTH_TEST_DSN: "mysql:host=127.0.0.1;port=${{ job.services.db.ports[3306] }};dbname=digiwtal_health_test"
+          HEALTH_TEST_USER: healthtest
+          HEALTH_TEST_PASSWORD: healthtest
+        run: php scripts/check-health-monitor.php

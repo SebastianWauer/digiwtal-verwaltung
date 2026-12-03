@@ -300,7 +300,7 @@ final class HealthMonitor
             return $this->result('timeout', $responseMs, null, $raw + ['error' => 'timeout'], $frontendHealth);
         }
 
-        if ($httpCode !== 200 || $body === null) {
+        if ($error !== null || $httpCode !== 200 || $body === null) {
             $raw['error'] = $body === null && $httpCode === 200 ? 'invalid_json' : 'http_error';
             if ($httpCode === 403) {
                 // Haeufigste Ursache: HEALTH_TOKEN fehlt in der .env der Instanz
@@ -327,11 +327,9 @@ final class HealthMonitor
 
         // Die Website ist Teil des Versprechens: Ein gesundes CMS hinter einer
         // toten Startseite ist fuer den Kunden kein gesunder Zustand.
-        if ($status === 'healthy' && $frontendChecked && !$frontendOk) {
-            $status = 'degraded';
-        }
+        $combinedStatus = $status === 'healthy' && $frontendChecked && !$frontendOk ? 'degraded' : $status;
 
-        return $this->result($status, $responseMs, $body, $raw, $frontendHealth);
+        return $this->result($status, $responseMs, $body, $raw, $frontendHealth, $combinedStatus);
     }
 
     /**
@@ -340,14 +338,16 @@ final class HealthMonitor
      * @param array<string,mixed> $frontendHealth
      * @return array{status:string,response_ms:int,cms_version:?string,frontend_version:?string,php_version:?string,raw_response:array<string,mixed>}
      */
-    private function result(string $status, int $responseMs, ?array $body, array $raw, array $frontendHealth): array
+    private function result(string $cmsStatus, int $responseMs, ?array $body, array $raw, array $frontendHealth, ?string $combinedStatus = null): array
     {
         if (is_array($body)) {
             $raw = array_merge($body, $raw);
         }
 
+        $raw['cms_health'] = ['status' => $cmsStatus, 'response_ms' => $responseMs];
+
         return [
-            'status'           => $status,
+            'status'           => $combinedStatus ?? $cmsStatus,
             'response_ms'      => max($responseMs, (int)($frontendHealth['response_ms'] ?? 0)),
             'cms_version'      => isset($body['cms_version']) ? (string)$body['cms_version'] : null,
             'frontend_version' => isset($body['frontend_version']) && $body['frontend_version'] !== null
@@ -362,140 +362,179 @@ final class HealthMonitor
     // Speichern und alarmieren
     // ---------------------------------------------------------------
 
+
     /**
-     * Ergebnis festhalten, Dashboard-Status spiegeln, bei Statuswechsel melden.
+     * Speichert jeden Messwert. Alarmzustand und Rohmessung werden gemeinsam
+     * geschrieben; Cron, CI und manuelle Prüfungen dürfen parallel laufen.
      *
-     * @param array<string,mixed> $result Rueckgabe von evaluate()
+     * @param array<string,mixed> $result Rückgabewert von evaluate()
      */
     public function record(int $customerId, string $customerName, array $result, string $source): void
     {
         $status = (string)($result['status'] ?? 'down');
-
-        // Vor dem Schreiben lesen: der Wechsel entscheidet ueber die Meldung.
-        $lastStatus = $this->lastStatus($customerId);
-
-        $stmt = $this->pdo->prepare("
-            INSERT INTO health_checks (customer_id, checked_at, status, cms_version, frontend_version, php_version, response_ms, raw_response)
-            VALUES (?, NOW(), ?, ?, ?, ?, ?, ?)
-        ");
-        $stmt->execute([
-            $customerId,
-            $status,
-            $result['cms_version'] ?? null,
-            $result['frontend_version'] ?? null,
-            $result['php_version'] ?? null,
-            (int)($result['response_ms'] ?? 0),
-            json_encode($result['raw_response'] ?? [], JSON_UNESCAPED_UNICODE),
-        ]);
-
-        $mapped = match ($status) {
-            'healthy'  => 'online',
-            'degraded' => 'degraded',
-            default    => 'offline',
-        };
-
-        $sync = $this->pdo->prepare("
-            INSERT INTO customer_health (customer_id, status, last_check_at)
-            VALUES (?, ?, NOW())
-            ON DUPLICATE KEY UPDATE status = VALUES(status), last_check_at = VALUES(last_check_at)
-        ");
-        $sync->execute([$customerId, $mapped]);
-
-        $this->alert($customerId, $customerName, $status, $lastStatus, $result, $source);
-    }
-
-    private function lastStatus(int $customerId): ?string
-    {
-        $stmt = $this->pdo->prepare("
-            SELECT status FROM health_checks
-            WHERE customer_id = ?
-            ORDER BY checked_at DESC
-            LIMIT 1
-        ");
-        $stmt->execute([$customerId]);
-        $row = $stmt->fetch(PDO::FETCH_ASSOC);
-
-        return $row ? (string)$row['status'] : null;
-    }
-
-    /** @param array<string,mixed> $result */
-    private function alert(int $customerId, string $customerName, string $status, ?string $lastStatus, array $result, string $source): void
-    {
-        $problem  = $status !== 'healthy' && ($lastStatus === null || $lastStatus === 'healthy');
-        $recovery = $status === 'healthy' && $lastStatus !== null && $lastStatus !== 'healthy';
-
-        if (!$problem && !$recovery) {
-            return;
-        }
-
         $raw = is_array($result['raw_response'] ?? null) ? $result['raw_response'] : [];
-        $url = (string)($raw['url'] ?? '');
+        $alerts = [];
 
-        if ($problem) {
-            $subject = "DIGIWTAL Health Alert: {$customerName} ist {$status}";
-            $body  = "Kunde: {$customerName}\n";
-            $body .= "Geprueft: " . $url . "\n";
-            $body .= "Quelle: {$source}\n";
-            $body .= "Status: {$status}\n";
-            $body .= "Zeitpunkt: " . date('Y-m-d H:i:s') . "\n";
-            $body .= "Antwortzeit: " . (int)($result['response_ms'] ?? 0) . "ms\n";
-            $body .= "CMS: " . (string)($result['cms_version'] ?? '-') . "\n";
-            $body .= "PHP: " . (string)($result['php_version'] ?? '-') . "\n";
-            $body .= "\nDetails:\n" . json_encode($raw, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+        $this->pdo->beginTransaction();
+        try {
+            // Vor dem ersten Alarm existiert noch keine Zustandszeile. Daher
+            // sperren wir stattdessen den vorhandenen Kundendatensatz.
+            $lock = $this->pdo->prepare("SELECT id FROM customers WHERE id = ? FOR UPDATE");
+            $lock->execute([$customerId]);
+            if ($lock->fetchColumn() === false) {
+                throw new RuntimeException("Health-Messung: Kunde nicht gefunden ({$customerId})");
+            }
+            $lock->closeCursor();
 
-            $this->sendMail($subject, $body);
-            $this->sendPush(
-                "⚠️ {$customerName} ist {$status}",
-                $url !== '' ? $url : 'Instanz nicht erreichbar',
-                'health-alert-' . $customerId
-            );
+            $stamp = (string)$this->pdo->query("SELECT NOW()")->fetchColumn();
+            $stmt = $this->pdo->prepare("
+                INSERT INTO health_checks (customer_id, checked_at, status, cms_version, frontend_version, php_version, response_ms, raw_response)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ");
+            $stmt->execute([
+                $customerId, $stamp, $status, $result['cms_version'] ?? null,
+                $result['frontend_version'] ?? null, $result['php_version'] ?? null,
+                (int)($result['response_ms'] ?? 0),
+                json_encode($raw, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR),
+            ]);
 
-            return;
+            $mapped = match ($status) {
+                'healthy'  => 'online',
+                'degraded' => 'degraded',
+                default    => 'offline',
+            };
+            $sync = $this->pdo->prepare("
+                INSERT INTO customer_health (customer_id, status, last_check_at)
+                VALUES (?, ?, ?)
+                ON DUPLICATE KEY UPDATE status = VALUES(status), last_check_at = VALUES(last_check_at)
+            ");
+            $sync->execute([$customerId, $mapped, $stamp]);
+
+            $signals = [
+                'cms' => [
+                    'status' => (string)($raw['cms_health']['status'] ?? $status),
+                    'url' => (string)($raw['url'] ?? ''),
+                    'response_ms' => (int)($raw['cms_health']['response_ms'] ?? 0),
+                ],
+            ];
+            $frontend = $raw['frontend_health'] ?? [];
+            if (!empty($frontend['checked'])) {
+                $signals['frontend'] = [
+                    'status' => ($frontend['error'] ?? null) === 'timeout' ? 'timeout' : (string)$frontend['status'],
+                    'url' => (string)$frontend['url'],
+                    'response_ms' => (int)$frontend['response_ms'],
+                ];
+            }
+            // Ein übersprungener Check (z. B. beim Rollout) ist keine Aussage
+            // über die Website und ändert deren Alarmzustand nicht.
+
+            foreach ($signals as $component => $signal) {
+                $state = $this->pdo->prepare("SELECT confirmed, pending_since, incident_started_at FROM health_alert_states WHERE customer_id = ? AND component = ?");
+                $state->execute([$customerId, $component]);
+                $previous = $state->fetch(PDO::FETCH_ASSOC) ?: [];
+                [$next, $event] = self::advanceAlert($previous, $signal['status'], $stamp);
+                $upsert = $this->pdo->prepare("
+                    INSERT INTO health_alert_states (customer_id, component, confirmed, pending_since, incident_started_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON DUPLICATE KEY UPDATE confirmed = VALUES(confirmed), pending_since = VALUES(pending_since),
+                        incident_started_at = VALUES(incident_started_at)
+                ");
+                $upsert->execute([$customerId, $component, $next['confirmed'], $next['pending_since'], $next['incident_started_at']]);
+                if ($event !== null) {
+                    $alerts[] = [$component, $signal, $event];
+                }
+            }
+
+            $this->pdo->commit();
+        } catch (Throwable $exception) {
+            if ($this->pdo->inTransaction()) {
+                $this->pdo->rollBack();
+            }
+            throw $exception;
         }
 
-        $duration = $this->outageDuration($customerId);
-        $subject  = "DIGIWTAL Recovery: {$customerName} wieder healthy - Ausfall {$duration}";
+        // I/O erst nach Commit, damit der Versand die Sperre nicht verlängert.
+        foreach ($alerts as [$component, $signal, $event]) {
+            $this->alert($customerId, $customerName, $component, $signal, $event, $result, $source, $stamp);
+        }
+    }
+
+    /**
+     * Klare Fehler sofort melden. Ein Timeout braucht einen weiteren Fehler;
+     * nach einem bestätigten Vorfall braucht Recovery zwei erfolgreiche Checks.
+     *
+     * @internal Separat testbare Zustandslogik, ohne Netzwerk oder Datenbank.
+     */
+    public static function advanceAlert(array $state, string $observation, string $stamp): array
+    {
+        $confirmed = $state['confirmed'] ?? null;
+        $pending = $state['pending_since'] ?? null;
+        $start = $state['incident_started_at'] ?? null;
+        if ($pending !== null && strtotime($stamp) - strtotime($pending) > self::RUN_STALE_AFTER) {
+            $pending = null;
+        }
+
+        $event = null;
+        if ($observation === 'healthy') {
+            if ($confirmed === 'problem') {
+                if ($pending === null) {
+                    $pending = $stamp;
+                } else {
+                    $event = ['kind' => 'recovery', 'start' => $start, 'end' => $pending];
+                    [$confirmed, $pending, $start] = ['healthy', null, null];
+                }
+            } else {
+                [$confirmed, $pending] = ['healthy', null];
+            }
+        } elseif ($confirmed === 'problem') {
+            $pending = null;
+        } elseif ($observation === 'timeout' && $pending === null) {
+            $pending = $stamp;
+        } else {
+            $start = $pending ?? $stamp;
+            [$confirmed, $pending] = ['problem', null];
+            $event = ['kind' => 'problem', 'start' => $start, 'end' => null];
+        }
+
+        return [['confirmed' => $confirmed, 'pending_since' => $pending, 'incident_started_at' => $start], $event];
+    }
+
+    private function alert(int $customerId, string $customerName, string $component, array $signal, array $event, array $result, string $source, string $stamp): void
+    {
+        $label = $component === 'cms' ? 'CMS' : 'Website';
+        $name = "{$customerName} ({$label})";
+        $status = $signal['status'];
+        $url = $signal['url'];
         $body  = "Kunde: {$customerName}\n";
-        $body .= "Geprueft: " . $url . "\n";
+        $body .= "Komponente: {$label}\n";
+        $body .= "Geprueft: {$url}\n";
         $body .= "Quelle: {$source}\n";
-        $body .= "Wiederhergestellt: " . date('Y-m-d H:i:s') . "\n";
-        $body .= "Ausfallzeit: {$duration}\n";
         $body .= "CMS: " . (string)($result['cms_version'] ?? '-') . "\n";
 
-        $this->sendMail($subject, $body);
-        $this->sendPush("✅ {$customerName} wieder online", "Ausfall: {$duration}", 'health-recovery-' . $customerId);
-    }
-
-    private function outageDuration(int $customerId): string
-    {
-        $stmt = $this->pdo->prepare("
-            SELECT MIN(checked_at) AS outage_start
-            FROM health_checks
-            WHERE customer_id = ?
-              AND status != 'healthy'
-              AND checked_at > COALESCE(
-                  (SELECT MAX(checked_at) FROM health_checks WHERE customer_id = ? AND status = 'healthy'),
-                  '1970-01-01'
-              )
-        ");
-        $stmt->execute([$customerId, $customerId]);
-        $row = $stmt->fetch(PDO::FETCH_ASSOC);
-        $start = ($row && $row['outage_start']) ? (string)$row['outage_start'] : '';
-        if ($start === '') {
-            return 'unbekannt';
+        if ($event['kind'] === 'problem') {
+            $firstSeen = $event['start'];
+            $body .= "Status: {$status}\n";
+            $body .= "Zeitpunkt: {$stamp}\n";
+            $body .= "Erstmals gemessen: {$firstSeen}\n";
+            $body .= "Antwortzeit: " . $signal['response_ms'] . "ms\n";
+            $body .= "PHP: " . (string)($result['php_version'] ?? '-') . "\n";
+            $body .= "\nDetails:\n" . json_encode($result['raw_response'] ?? [], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
+            $this->sendMail("DIGIWTAL Health Alert: {$name} ist {$status}", $body);
+            $this->sendPush("⚠️ {$name} ist {$status}", $url !== '' ? $url : 'Health-Prüfung fehlgeschlagen', "health-alert-{$customerId}-{$component}");
+            return;
         }
 
-        try {
-            $diff = (new DateTime($start))->diff(new DateTime());
-        } catch (Throwable) {
-            return 'unbekannt';
+        $duration = 'unbekannt';
+        if ($event['start'] !== null && $event['end'] !== null) {
+            $seconds = max(0, strtotime($event['end']) - strtotime($event['start']));
+            $duration = $seconds < 60 ? 'unter 1 Minute' : sprintf('%d min %02d s', intdiv($seconds, 60), $seconds % 60);
         }
-
-        // Frueher stand hier $diff->h * 66 - eine Stunde Ausfall wurde als
-        // 66 Minuten gemeldet.
-        $minutes = ($diff->days * 1440) + ($diff->h * 60) + $diff->i;
-
-        return $minutes . ' Minuten';
+        $firstHealthy = $event['end'];
+        $body .= "Wiederhergestellt: {$firstHealthy}\n";
+        $body .= "Bestätigt: {$stamp}\n";
+        $body .= "Gemessener Zeitraum: {$duration}\n";
+        $this->sendMail("DIGIWTAL Recovery: {$name} wieder healthy - Dauer {$duration}", $body);
+        $this->sendPush("✅ {$name} wieder online", "Gemessener Zeitraum: {$duration}", "health-recovery-{$customerId}-{$component}");
     }
 
     private function sendMail(string $subject, string $body): void
