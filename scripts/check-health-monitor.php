@@ -108,6 +108,28 @@ same('problem', state($pdo, 'frontend')['confirmed'], 'Erste Erholung bleibt unb
 recordProbe($monitor, $cms, $site, 'ci', 'healthy', 'healthy');
 same('healthy', state($pdo, 'frontend')['confirmed'], 'Zweite Erholung bestätigt Entwarnung');
 
+$site['http_code'] = 500;
+recordProbe($monitor, $cms, $site, 'cron', 'degraded', 'healthy');
+same('healthy', state($pdo, 'frontend')['confirmed'], 'Ein einzelner Website-500 öffnet keinen Vorfall');
+same(true, state($pdo, 'frontend')['pending_since'] !== null, 'Website-500 bleibt als Kandidat gespeichert');
+$site['http_code'] = 200;
+recordProbe($monitor, $cms, $site, 'ci', 'healthy', 'healthy');
+same(null, state($pdo, 'frontend')['pending_since'], 'Ein gesunder Check verwirft den einzelnen Website-500');
+$site['http_code'] = 500;
+recordProbe($monitor, $cms, $site, 'cron', 'degraded', 'healthy');
+$site['http_code'] = 503;
+recordProbe($monitor, $cms, $site, 'ci', 'degraded', 'healthy');
+same('problem', state($pdo, 'frontend')['confirmed'], 'Zwei Website-5xx bestätigen den Vorfall');
+$site['http_code'] = 200;
+recordProbe($monitor, $cms, $site, 'cron', 'healthy', 'healthy');
+recordProbe($monitor, $cms, $site, 'ci', 'healthy', 'healthy');
+$site['http_code'] = 404;
+recordProbe($monitor, $cms, $site, 'cron', 'degraded', 'healthy');
+same('problem', state($pdo, 'frontend')['confirmed'], 'Website-404 meldet weiterhin sofort');
+$site['http_code'] = 200;
+recordProbe($monitor, $cms, $site, 'cron', 'healthy', 'healthy');
+recordProbe($monitor, $cms, $site, 'ci', 'healthy', 'healthy');
+
 $cms['http_code'] = 500;
 $cms['body'] = null;
 recordProbe($monitor, $cms, $site, 'cron', 'down', 'down');

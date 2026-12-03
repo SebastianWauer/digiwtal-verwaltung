@@ -419,10 +419,13 @@ final class HealthMonitor
             ];
             $frontend = $raw['frontend_health'] ?? [];
             if (!empty($frontend['checked'])) {
+                $frontendHttpCode = (int)($frontend['http_code'] ?? 0);
                 $signals['frontend'] = [
                     'status' => ($frontend['error'] ?? null) === 'timeout' ? 'timeout' : (string)$frontend['status'],
                     'url' => (string)$frontend['url'],
                     'response_ms' => (int)$frontend['response_ms'],
+                    'http_code' => $frontendHttpCode,
+                    'confirm_failure' => $frontendHttpCode >= 500 && $frontendHttpCode < 600,
                 ];
             }
             // Ein übersprungener Check (z. B. beim Rollout) ist keine Aussage
@@ -432,7 +435,7 @@ final class HealthMonitor
                 $state = $this->pdo->prepare("SELECT confirmed, pending_since, incident_started_at FROM health_alert_states WHERE customer_id = ? AND component = ?");
                 $state->execute([$customerId, $component]);
                 $previous = $state->fetch(PDO::FETCH_ASSOC) ?: [];
-                [$next, $event] = self::advanceAlert($previous, $signal['status'], $stamp);
+                [$next, $event] = self::advanceAlert($previous, $signal['status'], $stamp, $signal['confirm_failure'] ?? false);
                 $upsert = $this->pdo->prepare("
                     INSERT INTO health_alert_states (customer_id, component, confirmed, pending_since, incident_started_at)
                     VALUES (?, ?, ?, ?, ?)
@@ -460,12 +463,12 @@ final class HealthMonitor
     }
 
     /**
-     * Klare Fehler sofort melden. Ein Timeout braucht einen weiteren Fehler;
-     * nach einem bestätigten Vorfall braucht Recovery zwei erfolgreiche Checks.
+     * Timeouts und HTTP-5xx bei Websites brauchen eine weitere Fehlmessung.
+     * Andere klare Fehler melden sofort; Erholung braucht zwei gute Checks.
      *
      * @internal Separat testbare Zustandslogik, ohne Netzwerk oder Datenbank.
      */
-    public static function advanceAlert(array $state, string $observation, string $stamp): array
+    public static function advanceAlert(array $state, string $observation, string $stamp, bool $confirmFailure = false): array
     {
         $confirmed = $state['confirmed'] ?? null;
         $pending = $state['pending_since'] ?? null;
@@ -488,7 +491,7 @@ final class HealthMonitor
             }
         } elseif ($confirmed === 'problem') {
             $pending = null;
-        } elseif ($observation === 'timeout' && $pending === null) {
+        } elseif (($observation === 'timeout' || $confirmFailure) && $pending === null) {
             $pending = $stamp;
         } else {
             $start = $pending ?? $stamp;
@@ -514,6 +517,9 @@ final class HealthMonitor
         if ($event['kind'] === 'problem') {
             $firstSeen = $event['start'];
             $body .= "Status: {$status}\n";
+            if (($signal['http_code'] ?? 0) > 0) {
+                $body .= "HTTP: " . $signal['http_code'] . "\n";
+            }
             $body .= "Zeitpunkt: {$stamp}\n";
             $body .= "Erstmals gemessen: {$firstSeen}\n";
             $body .= "Antwortzeit: " . $signal['response_ms'] . "ms\n";

@@ -66,9 +66,9 @@ Aktivitaet werden sie nach 60 Tagen abgeschaltet.
 - **Bewertet** wird an genau einer Stelle: `HealthMonitor::evaluate()` in der
   Verwaltung. Auch die Pipeline schickt nur ihre Rohmessung dorthin.
 - **Alarmiert** (Mail und Push) wird getrennt für CMS und Website und nur bei
-  einem bestätigten Zustandswechsel. Ein einzelner Timeout wird protokolliert,
-  ein weiterer Fehler bestätigt den Vorfall. Eindeutige Fehler werden sofort
-  gemeldet. Eine Entwarnung benötigt zwei erfolgreiche Prüfungen derselben
+  einem bestätigten Zustandswechsel. Ein einzelner Timeout oder HTTP-5xx einer
+  Website wird protokolliert; eine weitere Fehlmessung bestätigt den Vorfall.
+  Andere eindeutige Fehler, etwa HTTP 404, werden sofort gemeldet. Eine Entwarnung benötigt zwei erfolgreiche Prüfungen derselben
   Komponente. Die gemessene Dauer reicht von der ersten Fehlmessung bis zur
   ersten bestätigten erfolgreichen Messung. Ohne konfigurierte Frontend-URL
   gibt es keinen Website-Alarm.
