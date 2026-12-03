@@ -65,7 +65,17 @@ Aktivitaet werden sie nach 60 Tagen abgeschaltet.
   (`HealthMonitor::probeCms()` / `probeFrontend()`).
 - **Bewertet** wird an genau einer Stelle: `HealthMonitor::evaluate()` in der
   Verwaltung. Auch die Pipeline schickt nur ihre Rohmessung dorthin.
-- **Alarmiert** (Mail und Push) wird beim Statuswechsel, ebenfalls nur dort.
+- **Alarmiert** (Mail und Push) wird getrennt für CMS und Website und nur bei
+  einem bestätigten Zustandswechsel. Ein einzelner Timeout wird protokolliert,
+  ein weiterer Fehler bestätigt den Vorfall. Eindeutige Fehler werden sofort
+  gemeldet. Eine Entwarnung benötigt zwei erfolgreiche Prüfungen derselben
+  Komponente. Die gemessene Dauer reicht von der ersten Fehlmessung bis zur
+  ersten bestätigten erfolgreichen Messung. Ohne konfigurierte Frontend-URL
+  gibt es keinen Website-Alarm.
+- Das Dashboard zeigt weiterhin den letzten Messwert und kann daher schon
+  vor einem bestätigten Alarm auf ein Problem hinweisen.
+- Der Test `php scripts/check-health-monitor.php` überprüft die Alarmzustände
+  und mit einer leeren MariaDB-Testdatenbank die gemeinsame Speicherung.
 
 ## Wenn im Dashboard "Die Überwachung meldet sich nicht" steht
 
